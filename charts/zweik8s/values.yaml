@@ -89,6 +89,22 @@ imports: []
 #       matchLabels:
 #         zweik8s.io/access: "true"
 
+# A port range for exports that exist only while a Service does (e.g. per-job transfers), the
+# same on both sides. Port P is exported while Service <exportPrefix>P exists in exportNamespace
+# (it must serve port P), and imported here at <serviceName>.<release namespace>.svc:P (a
+# headless Service: callers connect to the gateway pod directly). Creating and deleting that
+# Service adds and removes the export; the gateway does not restart. Give exportNamespace's
+# write access only to the system that manages these exports.
+dynamic:
+  enabled: false
+  portStart: 22000
+  portEnd: 22099
+  exportNamespace: ""
+  exportPrefix: zweik8s-p
+  serviceName: zweik8s-dynamic
+  # Pods that may connect to the range here (NetworkPolicy), like imports[].callers.
+  callers: []
+
 # Runtime tuning; see docs/configuration.md. Unset keys keep the runtime defaults.
 tuning: {}
 #  maxSessions: 1024

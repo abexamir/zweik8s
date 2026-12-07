@@ -1,7 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
+- Dynamic exports: `dynamic` reserves a TCP port range on both gateways. Port P is exported while
+  Service `<exportPrefix>P` exists in `exportNamespace`, and imported at the headless Service
+  `dynamic.serviceName`, so a system that owns that namespace can add and remove exports per job
+  without changing the release or restarting the gateways.
+- An import and an export may use the same port number: they bind different addresses.
 - `zweik8s probe /metrics` (and any path other than `/readyz` and `/livez`) prints the response.
 
 ## 0.1.1

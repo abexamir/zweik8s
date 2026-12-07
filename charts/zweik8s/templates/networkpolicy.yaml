@@ -34,6 +34,24 @@ spec:
           protocol: {{ $p.protocol | default "TCP" | upper }}
         {{- end }}
     {{- end }}
+    {{- if .Values.dynamic.enabled }}
+    - from:
+        {{- range $c := .Values.dynamic.callers }}
+        - namespaceSelector:
+            {{- if eq $c.namespace "*" }} {}
+            {{- else }}
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $c.namespace }}
+            {{- end }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $c.matchLabels | nindent 14 }}
+        {{- end }}
+      ports:
+        - port: {{ .Values.dynamic.portStart }}
+          endPort: {{ .Values.dynamic.portEnd }}
+          protocol: TCP
+    {{- end }}
     {{- if and .Values.metrics.enabled .Values.metrics.allowFrom }}
     - from:
         {{- toYaml .Values.metrics.allowFrom | nindent 8 }}

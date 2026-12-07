@@ -15,6 +15,7 @@ cleanup() {
   for ns in $A $B; do
     ip netns pids $ns 2>/dev/null | xargs -r kill -9 2>/dev/null || true
     ip netns del $ns 2>/dev/null || true
+    rm -rf "/etc/netns/$ns"
   done
   rm -rf "$WORK"
 }
@@ -30,6 +31,8 @@ in_b() { ip netns exec $B "$@"; }
 # ── topology ─────────────────────────────────────────────────────────────────
 ip netns add $A
 ip netns add $B
+mkdir -p /etc/netns/$B
+{ echo "127.0.0.1 localhost"; for p in $(seq 22000 22009); do echo "127.0.0.1 dyn-$p.zweik8s.test"; done; } > /etc/netns/$B/hosts
 ip link add veth-a netns $A type veth peer name veth-b netns $B
 in_a ip addr add 10.99.0.1/24 dev veth-a
 in_b ip addr add 10.99.0.2/24 dev veth-b
@@ -40,12 +43,15 @@ in_b ip link set veth-b up
 wg genkey > "$WORK/a.key"; wg pubkey < "$WORK/a.key" > "$WORK/a.pub"
 wg genkey > "$WORK/b.key"; wg pubkey < "$WORK/b.key" > "$WORK/b.pub"
 
-# Site b exports a TCP echo, a UDP echo and iperf3; site a imports them.
+# Site b exports a TCP echo, a UDP echo and iperf3; site a imports them. Both reserve a dynamic
+# range: port P is exported while dyn-P.zweik8s.test:P (loopback, through site b's own hosts
+# file: ip netns exec mounts /etc/netns/<ns>/hosts) has a listener.
 cat > "$WORK/a.json" <<EOF
 {"localAddress":"169.254.77.1","peerAddress":"169.254.77.2","peerEndpoint":"10.99.0.2:51822",
  "listenPort":51822,"keys":{"privateKey":"$WORK/a.key","peerPublicKey":"$WORK/b.pub"},
  "health":{"bind":"127.0.0.1:9090"},
  "tuning":{"probeIntervalSeconds":1,"peerTimeoutSeconds":6,"drainSeconds":3},
+ "dynamic":{"portStart":22000,"portEnd":22009,"exportHost":"dyn-{port}.zweik8s.test"},
  "listeners":[
   {"name":"echo","bind":"pod","protocol":"TCP","listenPort":20001,"targetHost":"169.254.77.2","targetPort":20001},
   {"name":"uecho","bind":"pod","protocol":"UDP","listenPort":20002,"targetHost":"169.254.77.2","targetPort":20002},
@@ -56,6 +62,7 @@ cat > "$WORK/b.json" <<EOF
  "listenPort":51822,"keys":{"privateKey":"$WORK/b.key","peerPublicKey":"$WORK/a.pub"},
  "health":{"bind":"127.0.0.1:9090"},
  "tuning":{"probeIntervalSeconds":1,"peerTimeoutSeconds":6,"drainSeconds":3},
+ "dynamic":{"portStart":22000,"portEnd":22009,"exportHost":"dyn-{port}.zweik8s.test"},
  "listeners":[
   {"name":"echo","bind":"tunnel","protocol":"TCP","listenPort":20001,"targetHost":"localhost","targetPort":7001},
   {"name":"uecho","bind":"tunnel","protocol":"UDP","listenPort":20002,"targetHost":"localhost","targetPort":7002},
@@ -107,7 +114,8 @@ cat > "$WORK/tcp_check.py" <<'EOF'
 import hashlib, os, socket, sys, threading
 size = int(sys.argv[2])
 data = os.urandom(size)
-s = socket.create_connection((sys.argv[1], 20001), timeout=30)
+port = int(sys.argv[3]) if len(sys.argv) > 3 else 20001
+s = socket.create_connection((sys.argv[1], port), timeout=30)
 threading.Thread(target=lambda: (s.sendall(data), s.shutdown(socket.SHUT_WR)), daemon=True).start()
 got = bytearray()
 while chunk := s.recv(1 << 20):
@@ -131,6 +139,16 @@ except OSError:
     sys.exit(0)
 EOF
 
+cat > "$WORK/dyn_echo.py" <<'EOF'
+import socketserver, sys
+class T(socketserver.StreamRequestHandler):
+    def handle(self):
+        while data := self.request.recv(1 << 16):
+            self.request.sendall(data)
+socketserver.ThreadingTCPServer.allow_reuse_address = True
+socketserver.ThreadingTCPServer(("127.0.0.1", int(sys.argv[1])), T).serve_forever()
+EOF
+
 echo "data path"
 check "TCP: 64 MiB round trip is byte-identical" in_a python3 "$WORK/tcp_check.py" 10.99.0.1 $((64 << 20))
 check "TCP: 50 parallel sessions" bash -c "for i in \$(seq 50); do ip netns exec $A python3 $WORK/tcp_check.py 10.99.0.1 65536 & done; wait"
@@ -142,6 +160,19 @@ check "peer cannot reach the import port from the tunnel side" in_b python3 "$WO
 check "no forwarding through the gateway" bash -c "! ip netns exec $A ping -c1 -W1 -I zweik8s 10.99.0.2 >/dev/null"
 
 echo "observability"
+echo "dynamic range"
+check "dyn-22001.zweik8s.test resolves to loopback" in_b python3 -c "import socket; assert socket.gethostbyname('dyn-22001.zweik8s.test') == '127.0.0.1'"
+check "dynamic: a port without a target carries nothing" bash -c "! ip netns exec $A python3 $WORK/tcp_check.py 10.99.0.1 4096 22001"
+resets() { ip netns exec $A $BIN status | python3 -c 'import json,sys; print(json.load(sys.stdin)["transportResets"])'; }
+RESETS=$(resets)
+ip netns exec $B python3 "$WORK/dyn_echo.py" 22001 & DYN=$!; sleep 0.3
+check "dynamic: the target appears, the export works (1 MiB identical)" in_a python3 "$WORK/tcp_check.py" 10.99.0.1 $((1 << 20)) 22001
+check "dynamic: a neighbouring port stays empty" bash -c "! ip netns exec $A python3 $WORK/tcp_check.py 10.99.0.1 4096 22002"
+kill $DYN; wait $DYN 2>/dev/null || true
+check "dynamic: the target goes, the export is gone" bash -c "! ip netns exec $A python3 $WORK/tcp_check.py 10.99.0.1 4096 22001"
+check "dynamic: peer cannot reach a port outside the range" in_a python3 "$WORK/denied.py" 169.254.77.2 22010
+check "dynamic: no transport reset while exports came and went" test "$(resets)" = "$RESETS"
+
 check "/metrics exposes counters" bash -c "ip netns exec $A $BIN probe /metrics >/dev/null && ip netns exec $A python3 -c \"import urllib.request as u; t=u.urlopen('http://127.0.0.1:9090/metrics').read().decode(); assert 'zweik8s_peer_up 1' in t and 'listener=\\\"echo\\\"' in t\""
 check "/readyz is 200" in_a "$BIN" probe /readyz
 
