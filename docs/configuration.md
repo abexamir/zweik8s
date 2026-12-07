@@ -117,6 +117,34 @@ verification on and use the target's real name, e.g. `sslmode=verify-full` with 
 set to the certificate name and `hostaddr` to the import's address, or Vault's
 `VAULT_TLS_SERVER_NAME`.
 
+## Dynamic exports
+
+For exports that come and go with a job (e.g. one transfer), reserve a TCP port range on both
+sides instead of editing `exports` and `imports`:
+
+```yaml
+dynamic:
+  enabled: true
+  portStart: 22000
+  portEnd: 22099                  # at most 1000 ports
+  exportNamespace: muleark        # where the export Services live
+  exportPrefix: zweik8s-p
+  serviceName: zweik8s-dynamic    # headless Service callers use here
+  callers:
+    - namespace: muleark-backups
+      matchLabels: {app.kubernetes.io/managed-by: muleark}
+```
+
+- **Export:** create a Service `zweik8s-p22007` in `muleark` serving port 22007. While it
+  exists, the peer reaches it through port 22007; delete it and the export is gone. The gateway
+  resolves the name on every connection, so nothing restarts. Only the range is admitted from the
+  tunnel, and only names in `exportNamespace` are ever dialled.
+- **Import:** callers matching `callers` connect to `zweik8s-dynamic.<release namespace>.svc:22007`
+  (headless, so the gateway pod's own IP).
+- Both sides use the same range. Creating the Service is a natural lock on the port: allocate by
+  creating `zweik8s-p<P>` and moving to the next P if it already exists.
+- Restrict who may create Services in `exportNamespace`: they decide what the peer can reach.
+
 ## Metrics
 
 ```yaml

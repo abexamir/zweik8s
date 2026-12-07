@@ -101,5 +101,11 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   "listeners" $listeners
   "tuning" ($v.tuning | default dict)
   "health" (dict "bind" $health) -}}
+{{- with $v.dynamic }}{{ if .enabled -}}
+{{- if not (and .portStart .portEnd .exportNamespace) }}{{ fail "dynamic: portStart, portEnd and exportNamespace are required" }}{{ end -}}
+{{- if not .callers }}{{ fail "dynamic: callers are required" }}{{ end -}}
+{{- $_ := set $cfg "dynamic" (dict "portStart" (int .portStart) "portEnd" (int .portEnd)
+  "exportHost" (printf "%s{port}.%s.svc.%s" .exportPrefix .exportNamespace $v.clusterDomain)) -}}
+{{- end }}{{ end -}}
 {{- toPrettyJson $cfg -}}
 {{- end -}}

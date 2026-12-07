@@ -205,4 +205,19 @@ mod tests {
         assert!(rules.contains("udp dport 19999 accept"));
         assert!(rules.contains("policy drop"));
     }
+
+    #[test]
+    fn firewall_admits_the_dynamic_range() {
+        let c = Config::parse(
+            &serde_json::json!({
+                "localAddress": "169.254.99.1", "peerAddress": "169.254.99.2",
+                "peerEndpoint": "peer.example.com:31821", "listenPort": 51822,
+                "dynamic": {"portStart": 22000, "portEnd": 22002,
+                            "exportHost": "zweik8s-p{port}.muleark.svc.cluster.local"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(firewall(&c).contains("tcp dport { 22000, 22001, 22002 } accept"));
+    }
 }

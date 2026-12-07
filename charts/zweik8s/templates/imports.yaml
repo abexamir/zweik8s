@@ -1,3 +1,18 @@
+{{- if .Values.dynamic.enabled }}
+---
+# Callers of the dynamic range connect to the gateway pod's IP on the port they were given.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.dynamic.serviceName }}
+  labels:
+    {{- include "zweik8s.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    {{- include "zweik8s.selectorLabels" . | nindent 4 }}
+{{- end }}
 {{- range $i := .Values.imports }}
 ---
 apiVersion: v1

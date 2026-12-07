@@ -110,6 +110,48 @@ impl Default for Tuning {
     }
 }
 
+/// A port range both gateways reserve for exports that exist only while a Service does.
+///
+/// Every port P in the range is an import on this side (pod IP:P to the peer's tunnel address:P)
+/// and an export (tunnel address:P to `exportHost` with `{port}` replaced by P). The export works
+/// only while that name resolves, so creating and deleting the Service adds and removes it
+/// without touching the gateway. Keep the Service's namespace one that few can write to.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Dynamic {
+    pub port_start: u16,
+    pub port_end: u16,
+    /// e.g. `zweik8s-p{port}.muleark.svc.cluster.local`
+    pub export_host: String,
+}
+
+impl Dynamic {
+    fn listeners(&self, peer: Ipv4Addr) -> Vec<Listener> {
+        (self.port_start..=self.port_end)
+            .flat_map(|port| {
+                [
+                    Listener {
+                        name: format!("dynamic-import-{port}"),
+                        bind: Bind::Pod,
+                        protocol: Protocol::Tcp,
+                        listen_port: port,
+                        target_host: peer.to_string(),
+                        target_port: port,
+                    },
+                    Listener {
+                        name: format!("dynamic-export-{port}"),
+                        bind: Bind::Tunnel,
+                        protocol: Protocol::Tcp,
+                        listen_port: port,
+                        target_host: self.export_host.replace("{port}", &port.to_string()),
+                        target_port: port,
+                    },
+                ]
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct Health {
@@ -145,6 +187,8 @@ pub struct Config {
     #[serde(default)]
     pub listeners: Vec<Listener>,
     #[serde(default)]
+    pub dynamic: Option<Dynamic>,
+    #[serde(default)]
     pub tuning: Tuning,
     #[serde(default)]
     pub health: Health,
@@ -167,7 +211,19 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> Result<Config> {
-        let config: Config = serde_json::from_str(text).context("parsing config")?;
+        let mut config: Config = serde_json::from_str(text).context("parsing config")?;
+        if let Some(d) = &config.dynamic {
+            ensure!(
+                d.port_start >= 1024 && d.port_start <= d.port_end && d.port_end - d.port_start < 1000,
+                "dynamic: portStart-portEnd must be within 1024-65535 and at most 1000 ports"
+            );
+            ensure!(
+                d.export_host.contains("{port}"),
+                "dynamic: exportHost must contain {{port}}"
+            );
+            let extra = d.listeners(config.peer_address);
+            config.listeners.extend(extra);
+        }
         config.validate()?;
         Ok(config)
     }
@@ -268,8 +324,9 @@ impl Config {
                 "listener {}: listenPort must be at least 1024",
                 l.name
             );
+            // Imports bind the pod IP and exports the tunnel address: a port may serve both.
             ensure!(
-                ports.insert((l.listen_port, l.protocol)),
+                ports.insert((l.bind == Bind::Pod, l.listen_port, l.protocol)),
                 "listener {}: port {}/{} used twice",
                 l.name,
                 l.listen_port,
@@ -335,6 +392,56 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_range_expands_to_imports_and_exports() {
+        let mut v = base();
+        v["dynamic"] = serde_json::json!({"portStart": 22000, "portEnd": 22002,
+            "exportHost": "zweik8s-p{port}.muleark.svc.cluster.local"});
+        let c = parse(v).unwrap();
+        assert_eq!(c.listeners.len(), 2 + 6);
+        let export = c
+            .listeners
+            .iter()
+            .find(|l| l.name == "dynamic-export-22001")
+            .unwrap();
+        assert_eq!(export.bind, Bind::Tunnel);
+        assert_eq!(export.target_host, "zweik8s-p22001.muleark.svc.cluster.local");
+        assert_eq!(export.target_port, 22001);
+        let import = c
+            .listeners
+            .iter()
+            .find(|l| l.name == "dynamic-import-22002")
+            .unwrap();
+        assert_eq!(
+            (import.bind, import.target_host.as_str()),
+            (Bind::Pod, "169.254.99.1")
+        );
+    }
+
+    #[test]
+    fn import_and_export_may_share_a_port() {
+        let mut v = base();
+        v["listeners"][1]["protocol"] = "TCP".into();
+        v["listeners"][1]["listenPort"] = 20101.into();
+        assert!(parse(v).is_ok());
+    }
+
+    #[test]
+    fn rejects_bad_dynamic_ranges() {
+        for d in [
+            serde_json::json!({"portStart": 22010, "portEnd": 22000, "exportHost": "x-{port}.ns.svc"}),
+            serde_json::json!({"portStart": 500, "portEnd": 600, "exportHost": "x-{port}.ns.svc"}),
+            serde_json::json!({"portStart": 22000, "portEnd": 24000, "exportHost": "x-{port}.ns.svc"}),
+            serde_json::json!({"portStart": 22000, "portEnd": 22001, "exportHost": "fixed.ns.svc"}),
+            // Overlaps the static import on 20101.
+            serde_json::json!({"portStart": 20100, "portEnd": 20102, "exportHost": "x-{port}.ns.svc"}),
+        ] {
+            let mut v = base();
+            v["dynamic"] = d.clone();
+            assert!(parse(v).is_err(), "{d} should be rejected");
+        }
+    }
+
+    #[test]
     fn rejects_bad_configs() {
         let cases: Vec<(&str, Mutation)> = vec![
             (
@@ -351,8 +458,9 @@ mod tests {
             (
                 "duplicate port",
                 Box::new(|v| {
-                    v["listeners"][1]["protocol"] = "TCP".into();
-                    v["listeners"][1]["listenPort"] = 20101.into();
+                    let mut again = v["listeners"][0].clone();
+                    again["name"] = "db2".into();
+                    v["listeners"].as_array_mut().unwrap().push(again);
                 }),
             ),
             (
